@@ -39,7 +39,9 @@ end
 ```
 
 If you set `DONCE_SUDO` environment variable to `true`,
-  `docker` will be executed via `sudo`.
+  `docker` will be executed via `sudo` with GNU Coreutils `timeout` as its
+  supervisor. The privileged timeout must be available and permitted by the
+  configured sudo policy; a time limit of zero disables the supervisor timer.
 
 Host group/user IDs are passed to the build, as `GID` and `UID` args.
 You can use them, when you copy resources into the image, for example:

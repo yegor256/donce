@@ -8,7 +8,7 @@ require 'qbash'
 require 'timeout'
 
 # qbash's block form stops the command on return and does not drain stderr.
-# Keep the deadline inside popen3 so its implicit wait happens after the kill.
+# Avoid the implicit unbounded wait in the block form of popen3.
 class Kernel::DonceCli
   def initialize(timeout, stdout, stderr)
     @timeout = timeout
@@ -20,11 +20,7 @@ class Kernel::DonceCli
     env.each { |k, v| raise(ArgumentError, "env[#{k}] is nil") if v.nil? }
     start = Time.now
     buf = +''
-    status =
-      Open3.popen3(env.transform_values(&:to_s), '/bin/bash', '-c', cmd, pgroup: true) do |input, out, err, wait|
-        input.close
-        collect(cmd, wait, out, err, buf, level, limit)
-      end
+    status = execute(cmd, env, buf, level, limit)
     if check && !status.success?
       raise(StandardError, "The command '#{cmd}' failed (#{reason(status)}) in #{start.ago}\n#{buf}")
     end
@@ -48,22 +44,46 @@ class Kernel::DonceCli
     @error ||= e
   end
 
+  def execute(cmd, env, buf, level, limit)
+    input, out, err, wait = Open3.popen3(
+      env.transform_values(&:to_s), '/bin/bash', '-c', supervised(cmd, limit), pgroup: true
+    )
+    input.close
+    status = collect(cmd, wait, out, err, buf, level, limit)
+    status
+  ensure
+    stop(wait) if wait && !status
+    [input, out, err].compact.each { |stream| stream.close unless stream.closed? }
+  end
+
+  def supervised(cmd, limit)
+    return cmd unless cmd.start_with?('sudo docker ')
+    cmd.sub('sudo docker ', "sudo timeout --kill-after=0.1s #{limit.zero? ? limit : limit + 0.1}s docker ")
+  end
+
   def collect(cmd, wait, out, err, buf, level, limit)
-    status = nil
-    begin
+    readers = []
+    done = Queue.new
+    Timeout.timeout(limit) do
       emit(@stderr, level, "+ #{cmd} /##{wait.pid}")
-      reader = Thread.new { drain(err, @stderr, level, wait.pid) }
-      status =
-        Timeout.timeout(limit) do
-          drain(out, @stdout, level, wait.pid, buf)
-          reader.value
-          wait.value
-        end
-    ensure
-      unless status
-        stop(wait)
-        reader&.kill
+      readers << reading(done, err, @stderr, level, wait.pid)
+      readers << reading(done, out, @stdout, level, wait.pid, buf)
+      readers.length.times do
+        failure = done.pop
+        raise(failure) if failure
       end
+      wait.value
+    end
+  ensure
+    readers.each(&:kill)
+  end
+
+  def reading(done, stream, target, level, pid, buf = nil)
+    Thread.new do
+      drain(stream, target, level, pid, buf)
+      done << nil
+    rescue StandardError => e
+      done << e
     end
   end
 
@@ -72,10 +92,15 @@ class Kernel::DonceCli
   end
 
   def stop(wait)
-    Process.kill('TERM', -wait.pid)
+    signal?(-wait.pid, 'TERM') || (signal?(wait.pid, 'TERM') if wait.alive?)
     wait.join(0.1)
-    Process.kill('KILL', -wait.pid)
-  rescue Errno::ESRCH
+    signal?(-wait.pid, 'KILL') || (signal?(wait.pid, 'KILL') if wait.alive?)
+    wait.join(0.1)
+  end
+
+  def signal?(pid, name)
+    Process.kill(name, pid).positive?
+  rescue Errno::ESRCH, Errno::EPERM
     false
   end
 
