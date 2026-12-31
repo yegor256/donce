@@ -105,13 +105,13 @@ module Kernel
     docker = ENV['DONCE_SUDO'] ? 'sudo docker' : 'docker'
     command = command.join(' ') if command.is_a?(Array)
     cli = DonceCli.new(timeout, stdout, stderr)
-    img =
-      if image
-        image
-      else
-        i = "donce-#{SecureRandom.hex(6)}"
+    img = image || "donce-#{SecureRandom.hex(6)}"
+    container = nil
+    code = 0
+    begin
+      unless image
         a = [
-          "--tag #{i}",
+          "--tag #{img}",
           build_args.merge({ GID: Process.gid, UID: Process.uid }).map do |k, v|
             "--build-arg #{Shellwords.escape("#{k}=#{v}")}"
           end.join(' ')
@@ -127,25 +127,22 @@ module Kernel
         else
           raise(ArgumentError, 'Either "dockerfile" or "home" must be provided')
         end
-        i
       end
-    container = "donce-#{SecureRandom.hex(6)}"
-    code = 0
-    cmd = [
-      docker,
-      'run',
-      ('--detach' if block_given?),
-      '--name', Shellwords.escape(container),
-      "--add-host #{donce_host}:host-gateway",
-      args,
-      env.map { |k, v| "--env #{Shellwords.escape("#{k}=#{v}")}" }.join(' '),
-      ports.map { |k, v| "--publish #{Shellwords.escape("#{k}:#{v}")}" }.join(' '),
-      volumes.map { |k, v| "--volume #{Shellwords.escape("#{k}:#{v}")}" }.join(' '),
-      ("--user=#{Shellwords.escape("#{Process.uid}:#{Process.gid}")}" unless root),
-      Shellwords.escape(img),
-      command
-    ].compact.join(' ')
-    begin
+      container = "donce-#{SecureRandom.hex(6)}"
+      cmd = [
+        docker,
+        'run',
+        ('--detach' if block_given?),
+        '--name', Shellwords.escape(container),
+        "--add-host #{donce_host}:host-gateway",
+        args,
+        env.map { |k, v| "--env #{Shellwords.escape("#{k}=#{v}")}" }.join(' '),
+        ports.map { |k, v| "--publish #{Shellwords.escape("#{k}:#{v}")}" }.join(' '),
+        volumes.map { |k, v| "--volume #{Shellwords.escape("#{k}:#{v}")}" }.join(' '),
+        ("--user=#{Shellwords.escape("#{Process.uid}:#{Process.gid}")}" unless root),
+        Shellwords.escape(img),
+        command
+      ].compact.join(' ')
       out, code = cli.call(cmd, env:, check: false)
       unless code.zero?
         raise(

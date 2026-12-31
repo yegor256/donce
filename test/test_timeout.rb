@@ -125,6 +125,13 @@ class TestTimeout < Minitest::Test
     end
   end
 
+  def test_keeps_timeout_when_tag_is_missing
+    fake('build-missing') do |cli|
+      assert_raises(Timeout::Error) { donce(dockerfile: 'FROM scratch', timeout: 0.2) }
+      assert_includes(File.readlines("#{cli}.trace").to_h(&:split).keys, 'rmi')
+    end
+  end
+
   class UnsignalableCli < Kernel.const_get(:DonceCli)
     private
 
@@ -150,6 +157,10 @@ class TestTimeout < Minitest::Test
       calls = File.readlines("#{cli}.trace").to_h(&:split)
       assert_raises(Errno::ESRCH) { Process.kill(0, Integer(calls.fetch(verb))) }
       assert_includes(calls.keys, 'rm') if verb == 'logs'
+      if verb == 'build'
+        assert_includes(calls.keys, 'rmi')
+        assert_empty(Dir.glob("#{cli}.donce-*"))
+      end
     end
   end
 
@@ -174,8 +185,13 @@ class TestTimeout < Minitest::Test
       File.write(cli, <<~SH)
         #!/bin/bash
         echo "$1 $$" >> "$0.trace"
-        if [[ "$1" == "#{verb}" ]]; then
+        if [[ "$1" == build && "#{verb}" != build-missing ]]; then touch "$0.$3"; fi
+        if [[ "$1" == "#{verb}" || "$1" == build && "#{verb}" == build-missing ]]; then
           trap '' TERM; exec sleep 3
+        fi
+        if [[ "$1" == rmi ]]; then
+          [[ -f "$0.$2" ]] || exit 1
+          rm -f "$0.$2"
         fi
         if [[ "$1" == run && "#{verb}" == stderr ]]; then
           trap '' TERM

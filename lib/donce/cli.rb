@@ -29,8 +29,9 @@ class Kernel::DonceCli
 
   # Attempt every cleanup command, retaining the first failure.
   def cleanup(docker, container, image, level, failure)
-    attempt("#{docker} logs #{container}", level:).tap do
-      attempt("#{docker} rm --force #{container}")
+    logs = attempt("#{docker} logs #{container}", level:) if container
+    logs.tap do
+      attempt("#{docker} rm --force #{container}") if container
       attempt("#{docker} rmi #{image}", limit: @timeout.zero? ? 10 : [@timeout, 10].min) if image
       raise(@error) if @error && !failure
     end
