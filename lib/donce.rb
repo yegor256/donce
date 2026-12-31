@@ -5,10 +5,9 @@
 
 require 'logger'
 require 'os'
-require 'qbash'
 require 'securerandom'
 require 'shellwords'
-require 'timeout'
+require_relative 'donce/cli'
 require 'tmpdir'
 
 # Execute Docker container and clean up afterwards.
@@ -45,6 +44,8 @@ require 'tmpdir'
 # Copyright:: Copyright (c) 2024-2026 Yegor Bugayenko
 # License:: MIT
 module Kernel
+  private_constant :DonceCli
+
   # The name of the localhost inside Docker container.
   # @return [String] The hostname
   def donce_host
@@ -103,13 +104,14 @@ module Kernel
     raise(ArgumentError, 'The "build_args" must be a Hash') unless build_args.is_a?(Hash)
     docker = ENV['DONCE_SUDO'] ? 'sudo docker' : 'docker'
     command = command.join(' ') if command.is_a?(Array)
-    img =
-      if image
-        image
-      else
-        i = "donce-#{SecureRandom.hex(6)}"
+    cli = DonceCli.new(timeout, stdout, stderr)
+    img = image || "donce-#{SecureRandom.hex(6)}"
+    container = nil
+    code = 0
+    begin
+      unless image
         a = [
-          "--tag #{i}",
+          "--tag #{img}",
           build_args.merge({ GID: Process.gid, UID: Process.uid }).map do |k, v|
             "--build-arg #{Shellwords.escape("#{k}=#{v}")}"
           end.join(' ')
@@ -118,60 +120,43 @@ module Kernel
           Dir.mktmpdir do |tmp|
             dockerfile = dockerfile.join("\n") if dockerfile.is_a?(Array)
             File.write(File.join(tmp, 'Dockerfile'), dockerfile)
-            qbash("#{docker} build #{a} #{Shellwords.escape(tmp)}", stdout:, stderr:)
+            cli.call("#{docker} build #{a} #{Shellwords.escape(tmp)}")
           end
         elsif home
-          qbash("#{docker} build #{a} #{Shellwords.escape(home)}", stdout:, stderr:)
+          cli.call("#{docker} build #{a} #{Shellwords.escape(home)}")
         else
           raise(ArgumentError, 'Either "dockerfile" or "home" must be provided')
         end
-        i
       end
-    container = "donce-#{SecureRandom.hex(6)}"
-    out = nil
-    code = 0
-    cmd = [
-      docker,
-      'run',
-      ('--detach' if block_given?),
-      '--name', Shellwords.escape(container),
-      "--add-host #{donce_host}:host-gateway",
-      args,
-      env.map { |k, v| "--env #{Shellwords.escape("#{k}=#{v}")}" }.join(' '),
-      ports.map { |k, v| "--publish #{Shellwords.escape("#{k}:#{v}")}" }.join(' '),
-      volumes.map { |k, v| "--volume #{Shellwords.escape("#{k}:#{v}")}" }.join(' '),
-      ("--user=#{Shellwords.escape("#{Process.uid}:#{Process.gid}")}" unless root),
-      Shellwords.escape(img),
-      command
-    ].compact.join(' ')
-    begin
-      begin
-        out, code =
-          Timeout.timeout(timeout) do
-            qbash(cmd, stdout:, stderr:, accept: nil, both: true, env:)
-          end
-        unless code.zero?
-          raise(
-            ArgumentError,
-            "Failed to run #{cmd} (exit code is ##{code}, stdout has #{out.split("\n").count} lines)"
-          )
-        end
-        yield(container) if block_given?
-      ensure
-        logs = qbash(
-          "#{docker} logs #{Shellwords.escape(container)}",
-          level: code.zero? ? Logger::DEBUG : Logger::ERROR,
-          stdout:,
-          stderr:
+      container = "donce-#{SecureRandom.hex(6)}"
+      cmd = [
+        docker,
+        'run',
+        ('--detach' if block_given?),
+        '--name', Shellwords.escape(container),
+        "--add-host #{donce_host}:host-gateway",
+        args,
+        env.map { |k, v| "--env #{Shellwords.escape("#{k}=#{v}")}" }.join(' '),
+        ports.map { |k, v| "--publish #{Shellwords.escape("#{k}:#{v}")}" }.join(' '),
+        volumes.map { |k, v| "--volume #{Shellwords.escape("#{k}:#{v}")}" }.join(' '),
+        ("--user=#{Shellwords.escape("#{Process.uid}:#{Process.gid}")}" unless root),
+        Shellwords.escape(img),
+        command
+      ].compact.join(' ')
+      out, code = cli.call(cmd, env:, check: false)
+      unless code.zero?
+        raise(
+          ArgumentError,
+          "Failed to run #{cmd} (exit code is ##{code}, stdout has #{out.split("\n").count} lines)"
         )
-        out = logs if block_given?
-        qbash("#{docker} rm --force #{Shellwords.escape(container)}", stdout:, stderr:)
       end
-      out
+      yield(container) if block_given?
+    rescue StandardError => e
+      failure = e
+      raise
     ensure
-      Timeout.timeout(10) do
-        qbash("#{docker} rmi #{img}", stdout:, stderr:) unless image
-      end
+      logs = cli.cleanup(docker, container, image ? nil : img, code.zero? ? :debug : :error, failure)
     end
+    block_given? ? logs : out
   end
 end
